@@ -39,7 +39,8 @@ function rateLimit(key, max = 10, windowMs = 15 * 60 * 1000) {
 
 // ---------- usuarios ----------
 
-export const publicUser = (u) => u && { id: u.id, email: u.email, name: u.name, onboarded: !!u.onboarded, activeWorkspace: u.active_workspace };
+export const publicUser = (u) =>
+  u && { id: u.id, email: u.is_demo ? null : u.email, name: u.name, onboarded: !!u.onboarded, activeWorkspace: u.active_workspace, isDemo: !!u.is_demo, demoExpiresAt: u.demo_expires_at || null };
 export const getUser = (id) => getDb().prepare('SELECT * FROM users WHERE id = ?').get(id) || null;
 
 export function setUserField(id, field, value) {
@@ -47,11 +48,11 @@ export function setUserField(id, field, value) {
   getDb().prepare(`UPDATE users SET ${field} = ? WHERE id = ?`).run(value, id);
 }
 
-function createSession(req, res, userId) {
+export function createSession(req, res, userId, days = SESSION_DAYS) {
   const token = newToken();
-  const exp = new Date(Date.now() + SESSION_DAYS * 864e5).toISOString();
+  const exp = new Date(Date.now() + days * 864e5).toISOString();
   getDb().prepare('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)').run(sha256(token), userId, new Date().toISOString(), exp);
-  setSessionCookie(req, res, token, SESSION_DAYS * 86400);
+  setSessionCookie(req, res, token, Math.round(days * 86400));
 }
 
 export function userFromRequest(req) {
@@ -61,7 +62,9 @@ export function userFromRequest(req) {
     .prepare('SELECT u.* , s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?')
     .get(sha256(token));
   if (!row) return null;
-  if (row.expires_at < new Date().toISOString()) {
+  const now = new Date().toISOString();
+  // Cuenta de prueba vencida: deja de valer aunque la sesión siga viva (la limpieza la borra después).
+  if (row.expires_at < now || (row.is_demo && row.demo_expires_at && row.demo_expires_at < now)) {
     getDb().prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
     return null;
   }
@@ -119,7 +122,7 @@ export function authRoutes(app, wrap) {
     const mail = String(email || '').trim().toLowerCase();
     rateLimit(`login:${req.ip}:${mail}`);
     const u = getDb().prepare('SELECT * FROM users WHERE email = ?').get(mail);
-    if (!u || !verifyPassword(password, u.password_hash)) throw fail(401, 'Correo o contraseña incorrectos.');
+    if (!u || u.is_demo || !verifyPassword(password, u.password_hash)) throw fail(401, 'Correo o contraseña incorrectos.');
     createSession(req, res, u.id);
     res.json({ user: publicUser(u) });
   }));
@@ -136,3 +139,64 @@ export function authRoutes(app, wrap) {
     res.json({ user: publicUser(u) });
   });
 }
+
+// ---------- cuentas de prueba y eliminación de cuentas ----------
+
+export const DEMO_HOURS = Number(process.env.DEMO_HOURS || 24);
+
+/** Crea una cuenta de invitado que vence en DEMO_HOURS. Devuelve la fila del usuario. */
+export function createDemoUser() {
+  const db = getDb();
+  const id = crypto.randomUUID();
+  const exp = new Date(Date.now() + DEMO_HOURS * 36e5).toISOString();
+  db.prepare('INSERT INTO users (id, email, name, password_hash, created_at, is_demo, demo_expires_at) VALUES (?, ?, ?, ?, ?, 1, ?)').run(
+    id,
+    `invitado-${id.slice(0, 8)}@demo.invalid`,
+    'Invitado',
+    hashPassword(newToken()), // contraseña aleatoria que nadie conoce: solo se entra con la sesión
+    new Date().toISOString(),
+    exp
+  );
+  return getUser(id);
+}
+
+export const activeDemoCount = () => getDb().prepare('SELECT COUNT(*) AS n FROM users WHERE is_demo = 1 AND demo_expires_at > ?').get(new Date().toISOString()).n;
+
+/** Convierte una cuenta de prueba en cuenta real, conservando sus evaluaciones. */
+export function upgradeDemo(userId, { name, email, password }) {
+  const mail = String(email || '').trim().toLowerCase();
+  if (!EMAIL_RE.test(mail)) throw fail(400, 'Ingresa un correo válido.');
+  if (String(password || '').length < 8) throw fail(400, 'La contraseña debe tener al menos 8 caracteres.');
+  if (!String(name || '').trim()) throw fail(400, 'Ingresa tu nombre.');
+  const db = getDb();
+  if (db.prepare('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(mail, userId)) throw fail(409, 'Ya existe una cuenta con ese correo.');
+  db.prepare('UPDATE users SET email = ?, name = ?, password_hash = ?, is_demo = 0, demo_expires_at = NULL WHERE id = ? AND is_demo = 1').run(
+    mail,
+    String(name).trim().slice(0, 80),
+    hashPassword(password),
+    userId
+  );
+  // La sesión de prueba era corta: se extiende a la duración normal.
+  db.prepare('UPDATE sessions SET expires_at = ? WHERE user_id = ?').run(new Date(Date.now() + SESSION_DAYS * 864e5).toISOString(), userId);
+  return getUser(userId);
+}
+
+/** Elimina una cuenta y todo lo suyo (evaluaciones y sesiones caen en cascada). Devuelve los ids de sus evaluaciones. */
+export function deleteUser(userId) {
+  const db = getDb();
+  const ws = db.prepare('SELECT id FROM workspaces WHERE user_id = ?').all(userId).map((w) => w.id);
+  db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  return ws;
+}
+
+/** Borra cuentas de prueba vencidas y sesiones vencidas. Devuelve los ids de evaluaciones borradas. */
+export function cleanupExpired() {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const users = db.prepare('SELECT id FROM users WHERE is_demo = 1 AND demo_expires_at < ?').all(now).map((u) => u.id);
+  const ws = users.flatMap((id) => deleteUser(id));
+  db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now);
+  return { users: users.length, workspaces: ws };
+}
+
+export const clearSessionCookie = (req, res) => setSessionCookie(req, res, '', 0);

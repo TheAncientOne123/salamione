@@ -48,6 +48,7 @@ export async function listModels(cfg, opts = { timeoutMs: 20000, maxRetries: 0 }
 /** Traduce errores de cualquier proveedor a un mensaje claro y decide si se pasa al modo demo. */
 export function describeError(e, ai) {
   const name = ai ? PROVIDERS[ai.provider]?.label || ai.provider : 'el proveedor de IA';
+  if (e?.code === 'SSRF_BLOCKED' || e?.cause?.code === 'SSRF_BLOCKED') return { fallback: true, message: e.code ? e.message : e.cause.message };
   const status = e?.status;
   const text = `${e?.message || ''} ${e?.error?.message || ''} ${e?.code || ''} ${e?.type || ''} ${e?.error?.type || ''}`;
   if (status === 429 && /quota|credit|billing|insufficient/i.test(text)) return { fallback: true, message: `La cuenta de ${name} no tiene saldo o superó su cuota.` };

@@ -3,10 +3,20 @@
 // se degrada a json_object y finalmente a JSON pedido en el prompt (el verificador valida igual el resultado).
 import OpenAI from 'openai';
 import { parseJsonLoose, schemaInstruction } from './json.js';
+import { checkUrlSync, guardedAgent } from '../netguard.js';
 
 // Tiempo máximo por solicitud y reintentos: los define quien crea el cliente (la prueba de conexión usa valores cortos).
 export function openaiClient(cfg) {
-  return new OpenAI({ apiKey: cfg.apiKey || 'sin-clave', baseURL: cfg.baseURL || undefined, maxRetries: cfg.maxRetries ?? 1, timeout: cfg.timeoutMs ?? 5 * 60 * 1000 });
+  // URL escrita por el usuario (Ollama o servidor compatible): se valida y cada conexión pasa por el filtro anti-SSRF.
+  const userUrl = ['ollama', 'compatible'].includes(cfg.provider) && cfg.baseURL;
+  if (userUrl) checkUrlSync(cfg.baseURL);
+  return new OpenAI({
+    apiKey: cfg.apiKey || 'sin-clave',
+    baseURL: cfg.baseURL || undefined,
+    maxRetries: cfg.maxRetries ?? 1,
+    timeout: cfg.timeoutMs ?? 5 * 60 * 1000,
+    ...(userUrl ? { httpAgent: guardedAgent(cfg.baseURL) } : {}),
+  });
 }
 
 // Solo un error que habla del formato de salida justifica probar el siguiente formato; uno de clave o de modelo no.

@@ -41,7 +41,17 @@ export function openDb(file = process.env.DB_FILE || path.resolve('data/salamion
     CREATE INDEX IF NOT EXISTS idx_ws_user ON workspaces(user_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
   `);
+  migrate(db);
   return db;
 }
 
 export const getDb = () => db || openDb();
+
+/** Migraciones simples: agrega columnas nuevas a bases creadas con versiones anteriores. */
+function migrate(db) {
+  const cols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+  // Cuentas de prueba temporales (se borran solas). "demo_expires_at" evita chocar con sessions.expires_at.
+  if (!cols.has('is_demo')) db.exec('ALTER TABLE users ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0');
+  if (!cols.has('demo_expires_at')) db.exec('ALTER TABLE users ADD COLUMN demo_expires_at TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_users_demo ON users(is_demo, demo_expires_at)');
+}
